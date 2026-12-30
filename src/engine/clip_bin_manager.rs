@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::engine::cache_manager::latent_steps_to_pixel_frames;
 use crate::error::{PrefixStreamError, Result};
 use crate::tensor::{AudioData, Tensor};
 
@@ -36,8 +37,11 @@ pub struct ClipMeta {
     pub take_num: usize,
     /// ISO-like timestamp `YYYY-MM-DD HH:MM:SS`.
     pub timestamp: String,
-    /// Total pixel frames.
+    /// Total pixel frames (delivered post-crop frames when available).
     pub frames: usize,
+    /// Full latent-derived pixel frame count (`latent_steps_to_pixel_frames(T)`).
+    #[serde(default)]
+    pub latent_frames: Option<usize>,
     /// Width in pixels.
     pub width: usize,
     /// Height in pixels.
@@ -72,6 +76,7 @@ impl Default for ClipMeta {
             take_num: 1,
             timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             frames: 0,
+            latent_frames: None,
             width: 0,
             height: 0,
             fps: 24.0,
@@ -654,22 +659,25 @@ pub fn save_clip_asset(req: SaveClipRequest<'_>) -> Result<ClipMeta> {
     let clip_dir = get_clip_dir(req.base_dir, req.project_name, &clip_id)?;
     fs::create_dir_all(&clip_dir)?;
 
+    let latent_frame_count = req
+        .video_latent
+        .filter(|vlat| vlat.ndim() == 5)
+        .map(|vlat| latent_steps_to_pixel_frames(vlat.shape[2]));
+
     let mut frames_count = 0usize;
     let mut height = 0usize;
     let mut width = 0usize;
 
-    if let Some(imgs) = req.images {
-        if imgs.ndim() == 4 {
-            frames_count = imgs.shape[0];
-            height = imgs.shape[1];
-            width = imgs.shape[2];
-        }
-    } else if let Some(vlat) = req.video_latent {
-        if vlat.ndim() == 5 {
-            frames_count = (vlat.shape[2].saturating_sub(1)) * 4 + 1;
-            height = vlat.shape[3] * 8;
-            width = vlat.shape[4] * 8;
-        }
+    if let Some(imgs) = req.images.filter(|imgs| {
+        imgs.ndim() == 4 && (imgs.shape[0] > 1 || latent_frame_count.unwrap_or(0) <= 1)
+    }) {
+        frames_count = imgs.shape[0];
+        height = imgs.shape[1];
+        width = imgs.shape[2];
+    } else if let Some(vlat) = req.video_latent.filter(|vlat| vlat.ndim() == 5) {
+        frames_count = latent_frame_count.unwrap_or(0);
+        height = vlat.shape[3] * 8;
+        width = vlat.shape[4] * 8;
     }
 
     let mut has_v_lat = false;
@@ -737,6 +745,7 @@ pub fn save_clip_asset(req: SaveClipRequest<'_>) -> Result<ClipMeta> {
         take_num,
         timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         frames: frames_count,
+        latent_frames: latent_frame_count,
         width,
         height,
         fps: req.fps,

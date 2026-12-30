@@ -28,6 +28,43 @@ pub fn step_offsets(latent_t: usize) -> Vec<usize> {
     out
 }
 
+/// Replicate-pad odd `H`/`W` on a 5D video latent `[B, C, T, H, W]` to even dimensions
+/// so MiniMax H3's 2x2 `patchify_video` matches `PackedLayout`.
+fn pad_keyframe_spatial(latent: &Tensor) -> Result<Tensor> {
+    if latent.ndim() != 5 {
+        return Ok(latent.clone());
+    }
+    let b = latent.shape[0];
+    let c = latent.shape[1];
+    let t = latent.shape[2];
+    let h = latent.shape[3];
+    let w = latent.shape[4];
+    let pad_h = h % 2;
+    let pad_w = w % 2;
+    if pad_h == 0 && pad_w == 0 {
+        return Ok(latent.clone());
+    }
+    let new_h = h + pad_h;
+    let new_w = w + pad_w;
+    let mut out = vec![0.0f32; b * c * t * new_h * new_w];
+    for bi in 0..b {
+        for ci in 0..c {
+            for ti in 0..t {
+                let src_plane = ((bi * c + ci) * t + ti) * h * w;
+                let dst_plane = ((bi * c + ci) * t + ti) * new_h * new_w;
+                for hi in 0..new_h {
+                    let src_hi = hi.min(h - 1);
+                    for wi in 0..new_w {
+                        let src_wi = wi.min(w - 1);
+                        out[dst_plane + hi * new_w + wi] = latent.data[src_plane + src_hi * w + src_wi];
+                    }
+                }
+            }
+        }
+    }
+    Tensor::from_vec(vec![b, c, t, new_h, new_w], out)
+}
+
 /// Inject keyframe anchors into a MiniMax H3 conditioning payload so the model binds context.
 ///
 /// Drops any prior keyframe residing within `[0..head_end)` when `video_tail` or `anchor_video`
@@ -48,11 +85,12 @@ pub fn inject_minimax_keyframes(
     let mut head_end = 0usize;
 
     if let Some(v_tail) = video_tail {
-        let tail_t = v_tail.shape[2];
+        let padded_tail = pad_keyframe_spatial(v_tail)?;
+        let tail_t = padded_tail.shape[2];
         let tail_offsets = step_offsets(tail_t);
         head_end = latent_steps_to_pixel_frames(tail_t);
         for (k, &offset) in tail_offsets.iter().enumerate() {
-            let slice = v_tail.slice_axis(2, k, k + 1)?;
+            let slice = padded_tail.slice_axis(2, k, k + 1)?;
             keyframes.push(MinimaxKeyframe {
                 resolved_frame_index: offset as f32,
                 latent: Some(slice),
@@ -70,11 +108,12 @@ pub fn inject_minimax_keyframes(
             });
         }
     } else if let Some(anc_v) = anchor_video {
-        let anc_t = anc_v.shape[2];
+        let padded_anc = pad_keyframe_spatial(anc_v)?;
+        let anc_t = padded_anc.shape[2];
         let anc_offsets = step_offsets(anc_t);
         head_end = latent_steps_to_pixel_frames(anc_t);
         for (k, &offset) in anc_offsets.iter().enumerate() {
-            let slice = anc_v.slice_axis(2, k, k + 1)?;
+            let slice = padded_anc.slice_axis(2, k, k + 1)?;
             keyframes.push(MinimaxKeyframe {
                 resolved_frame_index: offset as f32,
                 latent: Some(slice),

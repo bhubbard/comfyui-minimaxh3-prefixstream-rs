@@ -86,6 +86,9 @@ pub struct KVCacheConfig {
     pub offload_to_cpu: bool,
     /// Continuation mode (`"Native Masked AV"` or `"Safe Native Keyframes"`).
     pub continuation_mode: String,
+    /// Audio continuation mode (`"Auto (Recommended)"`, `"Masked Prefix"`, or `"Native Audio Guide"`).
+    #[serde(default = "default_audio_continuation_mode")]
+    pub audio_continuation_mode: String,
     /// Pixel-space reference noise strength (`0.0` disables).
     pub reference_noise_strength: f32,
     /// End-of-window scale for reference noise ramp (`[0.0, 1.0]`).
@@ -100,6 +103,10 @@ pub struct KVCacheConfig {
     pub head_dim: usize,
 }
 
+fn default_audio_continuation_mode() -> String {
+    "Auto (Recommended)".to_string()
+}
+
 impl Default for KVCacheConfig {
     fn default() -> Self {
         Self {
@@ -110,6 +117,7 @@ impl Default for KVCacheConfig {
             rope_continuity: true,
             offload_to_cpu: true,
             continuation_mode: "Native Masked AV".to_string(),
+            audio_continuation_mode: default_audio_continuation_mode(),
             reference_noise_strength: 0.0,
             reference_noise_end_scale: 0.25,
             reference_noise_correlation: 0.75,

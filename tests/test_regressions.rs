@@ -364,3 +364,111 @@ fn test_disk_stream_appends_exports_and_checks_geometry() {
         serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
     assert_eq!(manifest_json["total_frames"], json!(18));
 }
+
+#[test]
+fn test_safe_native_saves_prefix_frames_metadata() {
+    use minimaxh3_prefixstream::nodes::{MiniMaxPrefixCacheApplierNode, MiniMaxPrefixCacheConfigNode};
+    use minimaxh3_prefixstream::tensor::{AvLatent, ConditioningEntry};
+
+    let cfg_node = MiniMaxPrefixCacheConfigNode;
+    let (_, mut session) = cfg_node.configure("Safe Native Keyframes", 39, 5, false, true, 0.0, 0.75, 0.25);
+    let applier = MiniMaxPrefixCacheApplierNode;
+
+    let prev = AvLatent::from_video_audio(Tensor::randn([1, 16, 17, 4, 4], 1), Tensor::randn([1, 32, 2, 100], 2));
+    let mut tgt = AvLatent::from_video_audio(Tensor::randn([1, 16, 17, 4, 4], 3), Tensor::randn([1, 32, 2, 100], 4));
+    tgt.metadata.insert("minimax_prefix_frames".to_string(), json!(99));
+    let cond = vec![ConditioningEntry::new(Tensor::zeros([1, 4, 8]))];
+
+    // Initial clip strips stale minimax_prefix_frames
+    let init_out = applier
+        .apply_cache(&mut session, &cond, None, Some(&tgt), None, None, None, None, None, None, 1.0, 1.0, "Match Video Handover", 0, 0.0, 1)
+        .unwrap();
+    assert!(!init_out.latent.unwrap().metadata.contains_key("minimax_prefix_frames"));
+
+    // Continuation records minimax_prefix_frames = 39
+    let cont_out = applier
+        .apply_cache(&mut session, &cond, Some(&prev), Some(&tgt), None, None, None, None, None, None, 1.0, 1.0, "Match Video Handover", 0, 0.0, 1)
+        .unwrap();
+    assert_eq!(cont_out.latent.unwrap().metadata.get("minimax_prefix_frames"), Some(&json!(39)));
+}
+
+#[test]
+fn test_auto_audio_mode_detects_ref_audio() {
+    use minimaxh3_prefixstream::nodes::{MiniMaxPrefixCacheApplierNode, MiniMaxPrefixCacheConfigNode};
+    use minimaxh3_prefixstream::tensor::{AvLatent, ConditioningEntry};
+
+    let cfg_node = MiniMaxPrefixCacheConfigNode;
+    let (_, mut session) = cfg_node.configure("Native Masked AV", 39, 5, false, true, 0.0, 0.75, 0.25);
+    let applier = MiniMaxPrefixCacheApplierNode;
+
+    let prev = AvLatent::from_video_audio(Tensor::randn([1, 16, 22, 4, 4], 5), Tensor::randn([1, 32, 2, 160], 6));
+    let tgt = AvLatent::from_video_audio(Tensor::randn([1, 16, 22, 4, 4], 7), Tensor::randn([1, 32, 2, 160], 8));
+
+    // Without ref_audio: Masked Prefix with requested feather
+    let cond_no_ref = vec![ConditioningEntry::new(Tensor::zeros([1, 4, 8]))];
+    let out_no_ref = applier
+        .apply_cache(&mut session, &cond_no_ref, Some(&prev), Some(&tgt), None, None, None, None, None, None, 1.0, 1.0, "Match Video Handover", 4, 0.0, 1)
+        .unwrap();
+    assert_eq!(out_no_ref.masked_av_plan.as_ref().unwrap().audio_feather_ticks, 4);
+    assert_eq!(
+        out_no_ref.latent.as_ref().unwrap().metadata.get("minimax_audio_continuation_mode"),
+        Some(&json!("Masked Prefix"))
+    );
+
+    // With ref_audio: Native Audio Guide + audio guide keyframe
+    let mut cond_with_ref = ConditioningEntry::new(Tensor::zeros([1, 4, 8]));
+    cond_with_ref.extra.insert("minimax_refs".to_string(), json!([{"kind": "audio"}]));
+    let out_with_ref = applier
+        .apply_cache(&mut session, &[cond_with_ref], Some(&prev), Some(&tgt), None, None, None, None, None, None, 1.0, 1.0, "Match Video Handover", 0, 0.0, 1)
+        .unwrap();
+    assert_eq!(
+        out_with_ref.latent.as_ref().unwrap().metadata.get("minimax_audio_continuation_mode"),
+        Some(&json!("Native Audio Guide"))
+    );
+    assert!(out_with_ref.conditioning[0].minimax_keyframes.iter().any(|kf| kf.audio_latent.is_some()));
+}
+
+#[test]
+fn test_clip_bin_meta_tracks_delivered_frames_and_latent_frames() {
+    use minimaxh3_prefixstream::engine::clip_bin_manager::{save_clip_asset, SaveClipRequest};
+
+    let tmp = tempfile::tempdir().unwrap();
+    // 17 latent steps = 57 pixel frames; delivered images cropped by 39 -> 18 frames
+    let vlat = Tensor::randn([1, 16, 17, 4, 4], 11);
+    let imgs = Tensor::rand([18, 16, 16, 3], 12);
+
+    let meta = save_clip_asset(SaveClipRequest {
+        base_dir: tmp.path(),
+        project_name: "FrameCountProj",
+        parent_id: None,
+        images: Some(&imgs),
+        video_latent: Some(&vlat),
+        audio_latent: None,
+        audio: None,
+        prompt: "trimmed clip",
+        seed: 1,
+        fps: 24.0,
+        save_tail_frames: 4,
+        source_video_path: None,
+        auto_encode_mp4: false,
+    })
+    .unwrap();
+
+    assert_eq!(meta.frames, 18);
+    assert_eq!(meta.latent_frames, Some(56));
+}
+
+#[test]
+fn test_inject_keyframes_pads_odd_spatial_dimensions() {
+    use minimaxh3_prefixstream::pipeline::long_video_director::inject_minimax_keyframes;
+    use minimaxh3_prefixstream::tensor::ConditioningEntry;
+
+    let odd_tail = Tensor::ones([1, 4, 5, 3, 5]);
+    let cond = vec![ConditioningEntry::new(Tensor::zeros([1, 4, 8]))];
+    let updated = inject_minimax_keyframes(&cond, Some(&odd_tail), None, None).unwrap();
+    assert_eq!(updated[0].minimax_keyframes.len(), 5);
+    for kf in &updated[0].minimax_keyframes {
+        let shape = &kf.latent.as_ref().unwrap().shape;
+        assert_eq!(shape, &[1, 4, 1, 4, 6]);
+    }
+}

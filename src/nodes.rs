@@ -29,7 +29,8 @@ use crate::pipeline::seam_protector::{
     stitch_video_latents, trim_audio_latents, trim_images_and_audio, trim_prefix_frames,
 };
 use crate::tensor::{
-    AudioData, AudioVae, AvLatent, ConditioningEntry, IdentityReference, Tensor, VideoVae,
+    AudioData, AudioVae, AvLatent, ConditioningEntry, IdentityReference, MinimaxKeyframe, Tensor,
+    VideoVae,
 };
 
 /// Canonical node class names registered by `ComfyUI-MiniMaxH3-PrefixStream`.
@@ -197,6 +198,25 @@ pub struct ApplierOutput {
     pub masked_av_plan: Option<MaskedAvPlan>,
 }
 
+
+/// Return `true` when conditioning carries an external reference audio track (`ref_audio`).
+fn has_audio_reference(conditioning: &[ConditioningEntry]) -> bool {
+    conditioning.iter().any(|entry| {
+        entry
+            .extra
+            .get("minimax_refs")
+            .and_then(|v| v.as_array())
+            .is_some_and(|refs| {
+                refs.iter().any(|r| {
+                    r.get("kind")
+                        .and_then(|k| k.as_str())
+                        .is_some_and(|k| k == "audio" || k == "video_audio")
+                        || r.get("audio_latent").is_some_and(|a| !a.is_null())
+                })
+            })
+    })
+}
+
 /// 2. `MiniMaxPrefixCacheApplier`: Applies Native Masked AV or Safe Native Keyframes continuation.
 #[derive(Debug, Clone, Default)]
 pub struct MiniMaxPrefixCacheApplierNode;
@@ -288,11 +308,18 @@ impl MiniMaxPrefixCacheApplierNode {
             if let (Some(ref src_v), Some(ref src_a), Some(tgt)) = (&prev_v, &prev_a, target_latent)
             {
                 if let (Some(ref tgt_v), Some(ref tgt_a)) = (&tgt.video, &tgt.audio) {
-                    let effective_feather = if has_ref_noise {
-                        0
+                    let raw_audio_mode = session.config.audio_continuation_mode.trim();
+                    let is_auto_audio = raw_audio_mode.to_ascii_lowercase().starts_with("auto");
+                    let (effective_audio_mode, base_feather) = if is_auto_audio {
+                        if has_audio_reference(conditioning) {
+                            ("Native Audio Guide", audio_feather_ticks)
+                        } else {
+                            ("Masked Prefix", audio_feather_ticks)
+                        }
                     } else {
-                        audio_feather_ticks
+                        (raw_audio_mode, audio_feather_ticks)
                     };
+                    let effective_feather = if has_ref_noise { 0 } else { base_feather };
                     let masked_res = apply_native_masked_av(
                         tgt_v,
                         tgt_a,
@@ -360,8 +387,22 @@ impl MiniMaxPrefixCacheApplierNode {
                                 json!(res.plan.actual_context_frames),
                             );
 
+                            out_lat.metadata.insert(
+                                "minimax_audio_continuation_mode".to_string(),
+                                json!(effective_audio_mode),
+                            );
+
                             // Drop head keyframes colliding with protected masked prefix
                             let protected_frames = res.plan.actual_context_frames;
+                            let audio_guide = if effective_audio_mode == "Native Audio Guide" {
+                                Some(src_a.slice_axis(
+                                    3,
+                                    res.plan.audio_start_tick,
+                                    res.plan.audio_end_tick,
+                                )?)
+                            } else {
+                                None
+                            };
                             let out_cond: Vec<ConditioningEntry> = conditioning
                                 .iter()
                                 .map(|entry| {
@@ -369,6 +410,13 @@ impl MiniMaxPrefixCacheApplierNode {
                                     cloned.minimax_keyframes.retain(|kf| {
                                         kf.resolved_frame_index >= protected_frames as f32
                                     });
+                                    if let Some(ref guide) = audio_guide {
+                                        cloned.minimax_keyframes.push(MinimaxKeyframe {
+                                            resolved_frame_index: 0.0,
+                                            latent: None,
+                                            audio_latent: Some(guide.clone()),
+                                        });
+                                    }
                                     cloned
                                 })
                                 .collect();
@@ -406,9 +454,22 @@ impl MiniMaxPrefixCacheApplierNode {
             source_start_step,
         )?;
 
+        let out_latent = target_latent.map(|tgt| {
+            let mut cloned = tgt.clone();
+            if previous_latent.is_some() && session.last_rolling_frames > 0 {
+                cloned.metadata.insert(
+                    "minimax_prefix_frames".to_string(),
+                    json!(session.last_rolling_frames),
+                );
+            } else if previous_latent.is_none() {
+                cloned.metadata.remove("minimax_prefix_frames");
+            }
+            cloned
+        });
+
         Ok(ApplierOutput {
             conditioning: updated_cond,
-            latent: target_latent.cloned(),
+            latent: out_latent,
             anchor_image: primary_anchor,
             identity_references: prepared_refs,
             masked_av_plan: None,
